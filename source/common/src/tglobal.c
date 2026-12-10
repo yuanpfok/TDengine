@@ -642,6 +642,7 @@ int32_t taosSetTfsCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "dataDir");
 
   int32_t nDisk = pItem->array ? (int32_t)taosArrayGetSize(pItem->array) : 0;
+  uInfo("taosSetTfsCfg: dataDir array size=%d, str=%s", nDisk, pItem->str);
 
   // 数组为空或只有一项时保持原有单目录行为，保证环境变量/命令行对 dataDir 的覆盖仍然生效
   if (nDisk <= 1) {
@@ -652,6 +653,7 @@ int32_t taosSetTfsCfg(SConfig *pCfg) {
     tsDiskCfg[0].primary = 1;
     tsDiskCfg[0].disable = 0;
     tstrncpy(tsDataDir, pItem->str, PATH_MAX);
+    uInfo("taosSetTfsCfg fallback: single dataDir=%s", tsDataDir);
     if (taosMulMkDir(tsDataDir) != 0) {
       int32_t errCode = TAOS_SYSTEM_ERROR(ERRNO);
       uError("failed to create dataDir:%s, since:%s", tsDataDir, tstrerror(errCode));
@@ -705,7 +707,7 @@ int32_t taosSetTfsCfg(SConfig *pCfg) {
   }
 
   // 2. 展开路径、创建目录并做去重校验
-  SArray *pRealDirs = taosArrayInit_s(TSDB_FILENAME_LEN, nDisk);
+  SArray *pRealDirs = taosArrayInit(nDisk, TSDB_FILENAME_LEN);
   if (pRealDirs == NULL) {
     TAOS_RETURN(terrno);
   }
@@ -762,6 +764,11 @@ int32_t taosSetTfsCfg(SConfig *pCfg) {
     }
   }
   tsDiskCfgNum = idx;
+  for (int32_t i = 0; i < tsDiskCfgNum; ++i) {
+    uInfo("dataDir[%d]=%s level=%d primary=%d disable=%d", i, tsDiskCfg[i].dir, tsDiskCfg[i].level,
+          tsDiskCfg[i].primary, tsDiskCfg[i].disable);
+  }
+  uInfo("tsDataDir=%s", tsDataDir);
 
 _exit:
   taosArrayDestroy(pRealDirs);
