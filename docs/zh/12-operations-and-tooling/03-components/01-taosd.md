@@ -1233,11 +1233,19 @@ charset 的有效值是 UTF-8。
 
 #### dataDir
 
-- 说明：数据文件目录，所有的数据文件都将写入该目录。
+- 说明：数据文件目录。支持配置多个本地挂载点，在配置文件中每行配置一个目录，格式为 `dataDir <path> <level> <primary>`，其中 `level` 目前仅支持 0，`primary` 为 1 表示主挂载点（有且仅有一个），为 0 表示其余同级挂载点。新创建的 vnode 主目录和数据文件会均衡分布在这些挂载点上。
 - 类型：字符串
 - 默认值：/var/lib/taos
+- 示例：
+
+  ```shell
+  dataDir /var/lib/taos 0 1
+  dataDir /mnt/data1 0 0
+  dataDir /mnt/data2 0 0
+  ```
+
 - 参数类型：局部配置参数
-- 动态修改：不支持
+- 动态修改：不支持，修改后需要重启
 - 支持版本：`v3.0.0.0` 引入
 
 #### diskIDCheckEnabled

@@ -640,21 +640,135 @@ void taosSetSkipKeyCheckMode(void) { tsSkipKeyCheckMode = true; }
 int32_t taosSetTfsCfg(SConfig *pCfg) {
   SConfigItem *pItem = NULL;
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "dataDir");
-  (void)memset(tsDataDir, 0, PATH_MAX);
 
-  int32_t size = taosArrayGetSize(pItem->array);
-  tsDiskCfgNum = 1;
-  tstrncpy(tsDiskCfg[0].dir, pItem->str, TSDB_FILENAME_LEN);
-  tsDiskCfg[0].level = 0;
-  tsDiskCfg[0].primary = 1;
-  tsDiskCfg[0].disable = 0;
-  tstrncpy(tsDataDir, pItem->str, PATH_MAX);
-  if (taosMulMkDir(tsDataDir) != 0) {
-    int32_t code = TAOS_SYSTEM_ERROR(ERRNO);
-    uError("failed to create dataDir:%s, since:%s", tsDataDir, tstrerror(code));
-    TAOS_RETURN(code);
+  int32_t nDisk = pItem->array ? (int32_t)taosArrayGetSize(pItem->array) : 0;
+
+  // 数组为空或只有一项时保持原有单目录行为，保证环境变量/命令行对 dataDir 的覆盖仍然生效
+  if (nDisk <= 1) {
+    (void)memset(tsDataDir, 0, PATH_MAX);
+    tsDiskCfgNum = 1;
+    tstrncpy(tsDiskCfg[0].dir, pItem->str, TSDB_FILENAME_LEN);
+    tsDiskCfg[0].level = 0;
+    tsDiskCfg[0].primary = 1;
+    tsDiskCfg[0].disable = 0;
+    tstrncpy(tsDataDir, pItem->str, PATH_MAX);
+    if (taosMulMkDir(tsDataDir) != 0) {
+      int32_t errCode = TAOS_SYSTEM_ERROR(ERRNO);
+      uError("failed to create dataDir:%s, since:%s", tsDataDir, tstrerror(errCode));
+      TAOS_RETURN(errCode);
+    }
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
   }
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+
+  if (nDisk > TFS_MAX_DISKS_PER_TIER) {
+    uError("too many dataDir entries:%d, max:%d", nDisk, TFS_MAX_DISKS_PER_TIER);
+    TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+  }
+
+  // 1. 字段校验：本版本仅支持同一级(level 0)的多挂载点
+  int32_t nPrimary = 0;
+  int32_t nEnabled = 0;
+  for (int32_t i = 0; i < nDisk; ++i) {
+    const SDiskCfg *pDisk = taosArrayGet(pItem->array, i);
+    if (pDisk->dir[0] == '\0') {
+      uError("dataDir entry %d is empty", i);
+      TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+    }
+    if (pDisk->level != 0) {
+      uError("dataDir:%s level:%d is not supported, only level 0 is supported", pDisk->dir, pDisk->level);
+      TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+    }
+    if (pDisk->primary < 0 || pDisk->primary > 1) {
+      uError("dataDir:%s has invalid primary:%d", pDisk->dir, pDisk->primary);
+      TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+    }
+    if (pDisk->disable < 0 || pDisk->disable > 1) {
+      uError("dataDir:%s has invalid disable:%d", pDisk->dir, pDisk->disable);
+      TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+    }
+    if (pDisk->primary == 1 && pDisk->disable == 1) {
+      uError("primary dataDir:%s cannot be disabled", pDisk->dir);
+      TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+    }
+    nPrimary += pDisk->primary;
+    nEnabled += (pDisk->disable == 0) ? 1 : 0;
+  }
+  if (nPrimary != 1) {
+    uError("exactly one primary dataDir is required, found %d; "
+           "use 'dataDir <path> 0 1' for the primary mount and 'dataDir <path> 0 0' for the others",
+           nPrimary);
+    TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+  }
+  if (nEnabled < 1) {
+    uError("at least one dataDir mount must be enabled");
+    TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+  }
+
+  // 2. 展开路径、创建目录并做去重校验
+  SArray *pRealDirs = taosArrayInit_s(TSDB_FILENAME_LEN, nDisk);
+  if (pRealDirs == NULL) {
+    TAOS_RETURN(terrno);
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t idx = 0;
+  for (int32_t i = 0; i < nDisk; ++i) {
+    const SDiskCfg *pDisk = taosArrayGet(pItem->array, i);
+    char            expanded[PATH_MAX] = {0};
+    char            realDir[TSDB_FILENAME_LEN] = {0};
+
+    if ((code = taosExpandDir(pDisk->dir, expanded, PATH_MAX)) != 0) {
+      uError("failed to expand dataDir:%s, since:%s", pDisk->dir, tstrerror(code));
+      goto _exit;
+    }
+    if (taosMulMkDir(expanded) != 0) {
+      code = TAOS_SYSTEM_ERROR(ERRNO);
+      uError("failed to create dataDir:%s, since:%s", expanded, tstrerror(code));
+      goto _exit;
+    }
+    if (taosRealPath(expanded, realDir, (int32_t)sizeof(realDir)) != 0) {
+      code = TAOS_SYSTEM_ERROR(ERRNO);
+      uError("failed to resolve dataDir:%s, since:%s", expanded, tstrerror(code));
+      goto _exit;
+    }
+    for (int32_t j = 0; j < (int32_t)taosArrayGetSize(pRealDirs); ++j) {
+      if (strcmp((char *)taosArrayGet(pRealDirs, j), realDir) == 0) {
+        uError("duplicate dataDir:%s", realDir);
+        code = TSDB_CODE_INVALID_CFG;
+        goto _exit;
+      }
+    }
+    if (taosArrayPush(pRealDirs, realDir) == NULL) {
+      code = terrno;
+      goto _exit;
+    }
+  }
+
+  // 3. 写入全局磁盘配置，主挂载点必须排第一，保证其 did.id 固定为 0
+  (void)memset(tsDiskCfg, 0, sizeof(tsDiskCfg));
+  for (int32_t primary = 1; primary >= 0; --primary) {
+    for (int32_t i = 0; i < nDisk; ++i) {
+      const SDiskCfg *pDisk = taosArrayGet(pItem->array, i);
+      if (pDisk->primary != primary) continue;
+
+      tstrncpy(tsDiskCfg[idx].dir, (char *)taosArrayGet(pRealDirs, i), TSDB_FILENAME_LEN);
+      tsDiskCfg[idx].level = 0;
+      tsDiskCfg[idx].primary = pDisk->primary;
+      tsDiskCfg[idx].disable = pDisk->disable;
+      if (pDisk->primary == 1) {
+        tstrncpy(tsDataDir, tsDiskCfg[idx].dir, PATH_MAX);
+      }
+      ++idx;
+    }
+  }
+  tsDiskCfgNum = idx;
+
+_exit:
+  taosArrayDestroy(pRealDirs);
+  if (code != 0) {
+    uError("failed to set dataDir configuration since %s", tstrerror(code));
+  }
+  TAOS_RETURN(code);
 }
 #else
 int32_t taosSetTfsCfg(SConfig *pCfg);
