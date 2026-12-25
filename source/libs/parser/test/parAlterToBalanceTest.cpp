@@ -1031,12 +1031,14 @@ TEST_F(ParserInitialATest, balanceVgroupLeader) {
   useDb("root", "test");
 
 #ifndef TD_ENTERPRISE
-  run("BALANCE VGROUP LEADER", TSDB_CODE_OSS_NOT_SUPPORT);
-  run("BALANCE VGROUP LEADER ON 1", TSDB_CODE_OSS_NOT_SUPPORT);
-  run("BALANCE VGROUP LEADER DATABASE test", TSDB_CODE_OSS_NOT_SUPPORT);
-  run("BALANCE VGROUP LEADER FORCE", TSDB_CODE_OSS_NOT_SUPPORT);
-  run("BALANCE VGROUP LEADER ON 1 FORCE", TSDB_CODE_OSS_NOT_SUPPORT);
-  run("BALANCE VGROUP LEADER DATABASE test FORCE", TSDB_CODE_OSS_NOT_SUPPORT);
+  // BALANCE VGROUP LEADER is available in the community edition as well (the mnode side is
+  // implemented in mndVgroup.c), so every syntactic variant must translate successfully.
+  run("BALANCE VGROUP LEADER");
+  run("BALANCE VGROUP LEADER ON 1");
+  run("BALANCE VGROUP LEADER DATABASE test");
+  run("BALANCE VGROUP LEADER FORCE");
+  run("BALANCE VGROUP LEADER ON 1 FORCE");
+  run("BALANCE VGROUP LEADER DATABASE test FORCE");
 #else
   // Expected value of req.reserved for the statement currently under test. The check
   // lambda captures this by reference; set it before each run() call.

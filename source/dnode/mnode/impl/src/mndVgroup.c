@@ -3216,7 +3216,15 @@ static int32_t mndAddAlterVgroupElectionBaselineActionToTrans(SMnode *pMnode, SV
 //
 // `index` selects which replica should be biased in forced mode; it is ignored in
 // non-forced mode.
+static int32_t mndAddVgroupBalanceToTransInt(SMnode *pMnode, SVgObj *pVgroup, STrans *pTrans, int32_t index, bool force,
+                                            bool resetBaseline);
+
 int32_t mndAddVgroupBalanceToTrans(SMnode *pMnode, SVgObj *pVgroup, STrans *pTrans, int32_t index, bool force) {
+  return mndAddVgroupBalanceToTransInt(pMnode, pVgroup, pTrans, index, force, true);
+}
+
+static int32_t mndAddVgroupBalanceToTransInt(SMnode *pMnode, SVgObj *pVgroup, STrans *pTrans, int32_t index, bool force,
+                                            bool resetBaseline) {
   int32_t code = 0;
   SSdb   *pSdb = pMnode->pSdb;
 
@@ -3268,8 +3276,10 @@ int32_t mndAddVgroupBalanceToTrans(SMnode *pMnode, SVgObj *pVgroup, STrans *pTra
 
     TAOS_CHECK_RETURN(mndAddAlterVnodeConfirmAction(pMnode, pTrans, NULL, pVgroup));
 
-    // Forced mode only: reset the elect baseline back to normal for all replicas.
-    if (force) {
+    // Forced mode only: reset the elect baseline back to normal for all replicas. Callers that
+    // need the biased baseline to survive until the election actually completes pass
+    // resetBaseline == false and rely on the sync layer's own restore-elect fallback timer.
+    if (force && resetBaseline) {
       TAOS_CHECK_RETURN(mndAddAlterVgroupElectionBaselineActionToTrans(pMnode, pVgroup, pTrans, -1));
     }
 
@@ -3294,9 +3304,7 @@ extern int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq);
 
 int32_t mndProcessVgroupBalanceLeaderMsg(SRpcMsg *pReq) { return mndProcessVgroupBalanceLeaderMsgImp(pReq); }
 
-#ifndef TD_ENTERPRISE
-int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) { return 0; }
-#endif
+// The community implementation of mndProcessVgroupBalanceLeaderMsgImp is defined at the end of this file.
 
 static int32_t mndCheckDnodeMemory(SMnode *pMnode, SDbObj *pOldDb, SDbObj *pNewDb, SVgObj *pOldVgroup,
                                    SVgObj *pNewVgroup, SArray *pArray) {
@@ -4231,6 +4239,289 @@ _OVER:
   tFreeSBalanceVgroupReq(&req);
   TAOS_RETURN(code);
 }
+
+#ifndef TD_ENTERPRISE
+
+// One vgroup taken into account when planning a leader rebalance.
+typedef struct {
+  int32_t vgId;
+  int8_t  replica;
+  int8_t  leaderIdx;      // index of the current leader inside dnodeId[]
+  int32_t leaderDnodeId;  // dnode hosting the current leader
+  int32_t dnodeId[TSDB_MAX_REPLICA + TSDB_MAX_LEARNER_REPLICA];
+} SLeaderBalanceVg;
+
+// A planned leader migration: move the leader of vgId to the replica at targetIdx.
+typedef struct {
+  int32_t vgId;
+  int8_t  targetIdx;
+} SLeaderBalanceMove;
+
+// Per-dnode leader counter used by the planner.
+typedef struct {
+  int32_t dnodeId;
+  int32_t numOfLeaders;
+  bool    online;
+} SLeaderBalanceDnode;
+
+// Hard cap of vgroups moved by a single transaction: every migrated vgroup expands to
+// (2 * replica + 2) sub-actions (force follower + elect baseline bias/reset + confirm), so a
+// larger batch would build an oversized transaction. The command can be re-run to continue.
+#define MND_LEADER_BALANCE_MAX_MOVES 64
+
+static int32_t mndLeaderBalanceFindDnode(SArray *pCnt, int32_t dnodeId) {
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pCnt); ++i) {
+    SLeaderBalanceDnode *pItem = taosArrayGet(pCnt, i);
+    if (pItem->dnodeId == dnodeId) return i;
+  }
+  return -1;
+}
+
+static int32_t mndCollectVgroupLeaders(SMnode *pMnode, SBalanceVgroupLeaderReq *pReq, SArray *pVgs) {
+  void *pIter = NULL;
+
+  while (1) {
+    SVgObj *pVgroup = NULL;
+    pIter = sdbFetch(pMnode->pSdb, SDB_VGROUP, pIter, (void **)&pVgroup);
+    if (pIter == NULL) break;
+
+    int32_t code = 0;
+    do {
+      mDebug("balance leader scan: vgId:%d, db:%s, replica:%d, tsma:%d, v1:%d/%d", pVgroup->vgId, pVgroup->dbName,
+             pVgroup->replica, (int32_t)pVgroup->isTsma, pVgroup->vnodeGid[0].dnodeId,
+             (int32_t)pVgroup->vnodeGid[0].syncState);
+      if (pVgroup->isTsma || pVgroup->replica <= 1) break;
+      if (pReq->vgId > 0 && pVgroup->vgId != pReq->vgId) break;
+      if (pReq->db[0] != '\0') {
+        // SVgObj.dbName carries the "<dbUid>.<name>" form, so only the part after the last dot is
+        // comparable with the database name the user typed.
+        const char *pDbName = strrchr(pVgroup->dbName, '.');
+        pDbName = (pDbName != NULL) ? pDbName + 1 : pVgroup->dbName;
+        if (strcmp(pDbName, pReq->db) != 0) break;
+      }
+
+      int8_t leaderIdx = -1;
+      for (int8_t i = 0; i < pVgroup->replica; ++i) {
+        if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEADER ||
+            pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER) {
+          leaderIdx = i;
+          break;
+        }
+      }
+      if (leaderIdx < 0) break;
+
+      SLeaderBalanceVg item = {0};
+      item.vgId = pVgroup->vgId;
+      item.replica = pVgroup->replica;
+      item.leaderIdx = leaderIdx;
+      item.leaderDnodeId = pVgroup->vnodeGid[leaderIdx].dnodeId;
+      for (int8_t i = 0; i < pVgroup->replica; ++i) item.dnodeId[i] = pVgroup->vnodeGid[i].dnodeId;
+
+      if (taosArrayPush(pVgs, &item) == NULL) code = TSDB_CODE_OUT_OF_MEMORY;
+    } while (0);
+
+    sdbRelease(pMnode->pSdb, pVgroup);
+    if (code != 0) TAOS_RETURN(code);
+  }
+
+  TAOS_RETURN(0);
+}
+
+// Community implementation of `balance vgroup leader [on <vgId>] [database <db>] [force]`.
+//
+// Background: mndSortVnodeGid() always sorts vnodeGid[] by dnodeId, and the leader of a freshly
+// created vgroup ends up on vnodeGid[0], i.e. the smallest dnode id of the replica set. Nothing
+// rebalances leaders afterwards, so low-id dnodes accumulate leaders while high-id dnodes can never
+// win an election. This handler plans a target distribution (leaders evenly spread over online
+// dnodes) and forces the chosen replicas to take over via mndAddVgroupBalanceToTrans().
+int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
+  SMnode *pMnode = pReq->info.node;
+  int32_t code = -1;
+  SArray *pVgs = NULL;
+  SArray *pMoves = NULL;
+  SArray *pCnt = NULL;
+  SArray *pDnodes = NULL;
+  STrans *pTrans = NULL;
+  int64_t curMs = taosGetTimestampMs();
+  int64_t tss = taosGetTimestampMs();
+
+  SBalanceVgroupLeaderReq req = {0};
+  if (tDeserializeSBalanceVgroupLeaderReq(pReq->pCont, pReq->contLen, &req) != 0) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _OVER;
+  }
+
+  if ((code = mndCheckOperPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_BALANCE_VGROUP_LEADER)) !=
+      0) {
+    goto _OVER;
+  }
+
+  bool force = (req.reserved == 1);
+  mInfo("start to balance vgroup leader, vgId:%d, db:%s, force:%d", req.vgId, req.db, (int32_t)force);
+
+  pVgs = taosArrayInit(64, sizeof(SLeaderBalanceVg));
+  pMoves = taosArrayInit(32, sizeof(SLeaderBalanceMove));
+  pDnodes = mndBuildDnodesArray(pMnode, 0, NULL);
+  if (pVgs == NULL || pMoves == NULL || pDnodes == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    terrno = code;
+    goto _OVER;
+  }
+
+  if ((code = mndCollectVgroupLeaders(pMnode, &req, pVgs)) != 0) goto _OVER;
+
+  int32_t numOfVgs = taosArrayGetSize(pVgs);
+  if (numOfVgs == 0) {
+    mInfo("no vgroup need to balance leader");
+    code = 0;
+    goto _OVER;
+  }
+
+  pCnt = taosArrayInit(taosArrayGetSize(pDnodes), sizeof(SLeaderBalanceDnode));
+  if (pCnt == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    terrno = code;
+    goto _OVER;
+  }
+
+  int32_t numOfOnline = 0;
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pDnodes); ++i) {
+    SDnodeObj          *pDnode = taosArrayGet(pDnodes, i);
+    SLeaderBalanceDnode item = {.dnodeId = pDnode->id, .numOfLeaders = 0, .online = mndIsDnodeOnline(pDnode, curMs)};
+    if (taosArrayPush(pCnt, &item) == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      terrno = code;
+      goto _OVER;
+    }
+    if (item.online) ++numOfOnline;
+  }
+
+  if (numOfOnline < 2) {
+    mInfo("no need to balance vgroup leader since online dnode num is %d", numOfOnline);
+    code = 0;
+    goto _OVER;
+  }
+
+  for (int32_t i = 0; i < numOfVgs; ++i) {
+    SLeaderBalanceVg *pItem = taosArrayGet(pVgs, i);
+    int32_t           idx = mndLeaderBalanceFindDnode(pCnt, pItem->leaderDnodeId);
+    if (idx >= 0) ((SLeaderBalanceDnode *)taosArrayGet(pCnt, idx))->numOfLeaders++;
+  }
+
+  // Target: every online dnode hosts at most ceil(numOfVgs / numOfOnline) leaders.
+  int32_t expected = (numOfVgs + numOfOnline - 1) / numOfOnline;
+  if (expected < 1) expected = 1;
+
+  for (int32_t i = 0; i < numOfVgs && taosArrayGetSize(pMoves) < MND_LEADER_BALANCE_MAX_MOVES; ++i) {
+    SLeaderBalanceVg *pItem = taosArrayGet(pVgs, i);
+    int32_t           srcIdx = mndLeaderBalanceFindDnode(pCnt, pItem->leaderDnodeId);
+    if (srcIdx < 0) continue;
+
+    SLeaderBalanceDnode *pSrc = taosArrayGet(pCnt, srcIdx);
+    if (pSrc->numOfLeaders <= expected) continue;
+
+    // Pick the online replica with the fewest leaders as the new leader candidate.
+    int8_t  bestIdx = -1;
+    int32_t bestCnt = 0;
+    int32_t dstIdx = -1;
+    for (int8_t j = 0; j < pItem->replica; ++j) {
+      if (j == pItem->leaderIdx) continue;
+      int32_t idx = mndLeaderBalanceFindDnode(pCnt, pItem->dnodeId[j]);
+      if (idx < 0) continue;
+
+      SLeaderBalanceDnode *pDst = taosArrayGet(pCnt, idx);
+      if (!pDst->online) continue;
+      if (pDst->numOfLeaders >= pSrc->numOfLeaders) continue;
+      if (bestIdx < 0 || pDst->numOfLeaders < bestCnt) {
+        bestIdx = j;
+        bestCnt = pDst->numOfLeaders;
+        dstIdx = idx;
+      }
+    }
+    if (bestIdx < 0 || dstIdx < 0) continue;
+
+    SLeaderBalanceMove move = {.vgId = pItem->vgId, .targetIdx = bestIdx};
+    if (taosArrayPush(pMoves, &move) == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      terrno = code;
+      goto _OVER;
+    }
+
+    pSrc->numOfLeaders--;
+    ((SLeaderBalanceDnode *)taosArrayGet(pCnt, dstIdx))->numOfLeaders++;
+    mInfo("vgId:%d, leader will be moved from dnode:%d to dnode:%d, force:%d", pItem->vgId, pItem->leaderDnodeId,
+          pItem->dnodeId[bestIdx], (int32_t)force);
+  }
+
+  int32_t numOfMoves = taosArrayGetSize(pMoves);
+  if (numOfMoves == 0) {
+    mInfo("no vgroup need to balance leader, current distribution is balanced");
+    code = 0;
+    goto _OVER;
+  }
+
+  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, pReq, "balance-vgroup-leader");
+  if (pTrans == NULL) {
+    code = TSDB_CODE_MND_RETURN_VALUE_NULL;
+    if (terrno != 0) code = terrno;
+    goto _OVER;
+  }
+  mndTransSetSerial(pTrans);
+  // The leader balance transaction only carries redo actions (force-follower + elect baseline),
+  // it never modifies mnode metadata, so it must be flagged as changeless.
+  mndTransSetChangeless(pTrans);
+  TAOS_CHECK_GOTO(mndTransCheckConflict(pMnode, pTrans), NULL, _OVER);
+
+  int32_t applied = 0;
+  for (int32_t i = 0; i < numOfMoves; ++i) {
+    SLeaderBalanceMove *pMove = taosArrayGet(pMoves, i);
+    SVgObj             *pVgroup = mndAcquireVgroup(pMnode, pMove->vgId);
+    if (pVgroup == NULL) {
+      mError("failed to balance leader of vgId:%d since vgroup not found", pMove->vgId);
+      continue;
+    }
+
+    // resetBaseline == false keeps the biased elect baseline in place until the new leader is
+    // elected; the sync layer restores it automatically afterwards.
+    code = mndAddVgroupBalanceToTransInt(pMnode, pVgroup, pTrans, pMove->targetIdx, force, false);
+    mndReleaseVgroup(pMnode, pVgroup);
+    if (code != 0) {
+      mError("trans:%d, failed to balance leader of vgId:%d since %s", pTrans->id, pMove->vgId, tstrerror(code));
+      goto _OVER;
+    }
+    ++applied;
+  }
+
+  if (applied == 0) {
+    mInfo("no leader balance action generated");
+    code = 0;
+    goto _OVER;
+  }
+
+  if (mndTransPrepare(pMnode, pTrans) != 0) goto _OVER;
+  mInfo("trans:%d, prepared to balance leader of %d vgroups", pTrans->id, applied);
+  code = TSDB_CODE_ACTION_IN_PROGRESS;
+
+_OVER:
+  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("failed to balance vgroup leader since %s", tstrerror(code));
+  }
+
+  if (tsAuditLevel >= AUDIT_LEVEL_CLUSTER) {
+    double duration = (double)(taosGetTimestampMs() - tss) / 1000;
+    auditRecord(pReq, pMnode->clusterId, "balanceVgroupLeader", "", "", req.sql, req.sqlLen, duration, 0);
+  }
+
+  mndTransDrop(pTrans);
+  taosArrayDestroy(pVgs);
+  taosArrayDestroy(pMoves);
+  taosArrayDestroy(pCnt);
+  taosArrayDestroy(pDnodes);
+  tFreeSBalanceVgroupLeaderReq(&req);
+  TAOS_RETURN(code);
+}
+
+#endif
 
 bool mndVgroupInDb(SVgObj *pVgroup, int64_t dbUid) { return !pVgroup->isTsma && pVgroup->dbUid == dbUid; }
 

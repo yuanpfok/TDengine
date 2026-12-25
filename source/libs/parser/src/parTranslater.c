@@ -35754,7 +35754,6 @@ static int32_t translateAssignLeader(STranslateContext* pCxt, SAssignLeaderStmt*
 }
 
 static int32_t translateBalanceVgroupLeader(STranslateContext* pCxt, SBalanceVgroupLeaderStmt* pStmt) {
-  PAR_ENTERPRISE_ONLY(pCxt, "BALANCE VGROUP LEADER");
   SBalanceVgroupLeaderReq req = {0};
   req.vgId = pStmt->vgId;
   // Reuse the pre-existing `reserved` field to carry the force flag for full
