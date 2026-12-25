@@ -3199,6 +3199,37 @@ static int32_t mndAddAlterVgroupElectionBaselineActionToTrans(SMnode *pMnode, SV
   return code; 
 }
 
+// P2: spread the initial leader of a newly created vgroup across its replicas.
+//
+// mndGetAvailableDnode() calls mndSortVnodeGid(), so vnodeGid[] is always sorted by dnodeId
+// ascending, and without any bias the replica created first wins the first election, so every new
+// vgroup got vnodeGid[0] - the smallest dnodeId of its replica set - as leader. On a multi-dnode
+// cluster that pins all leaders on the low-id dnodes (observed: 47/30/26/25/0 on 5 dnodes).
+//
+// Two things make the initial leader deterministic (see mndSetCreateDbRedoActions):
+//   1. the target replica (index = vgId % replica) is created first, and each create-vnode takes
+//      long enough that the target's elect timer starts seconds before its peers;
+//   2. the elect baseline is then biased: the target gets a 1500ms election timeout and all other
+//      replicas 5000ms, which also re-arms their timers.
+// Because replica sets rotate while vnodes are allocated (the allocation score is proportional to
+// the number of vnodes already placed), vgId % replica spreads the leaders evenly over the dnodes
+// the database is created on.
+//
+// Must be called after the create-vnode actions of the same vgroup and before
+// mndAddAlterVnodeConfirmAction(). All of them carry groupId == vgId, so a group-parallel
+// transaction executes them in exactly this order. Non-leader replicas are restored to their
+// original baseline by the sync layer after SYNC_RESTORE_ELECT_TIMEOUT_MS.
+int32_t mndAddInitialVgroupLeaderBiasToTrans(SMnode *pMnode, STrans *pTrans, SVgObj *pVgroup) {
+  if (pVgroup->replica <= 1) {
+    return 0;  // single replica: the only vnode is the leader by definition
+  }
+
+  int32_t index = pVgroup->vgId % pVgroup->replica;
+  mInfo("trans:%d, vgId:%d, bias initial leader to vnode:%d dnode:%d, replica:%d", pTrans->id, pVgroup->vgId, index,
+        pVgroup->vnodeGid[index].dnodeId, pVgroup->replica);
+  return mndAddAlterVgroupElectionBaselineActionToTrans(pMnode, pVgroup, pTrans, index);
+}
+
 // Build the sub-transaction actions that rebalance the leader of a single vgroup.
 //
 // Two modes are supported, selected by the `force` flag:

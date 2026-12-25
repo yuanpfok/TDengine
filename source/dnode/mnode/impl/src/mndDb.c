@@ -873,10 +873,22 @@ static int32_t mndSetCreateDbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj 
   for (int32_t vg = 0; vg < pDb->cfg.numOfVgroups; ++vg) {
     SVgObj *pVgroup = pVgroups + vg;
 
-    for (int32_t vn = 0; vn < pVgroup->replica; ++vn) {
+    // Create the replica that should lead first (see mndAddInitialVgroupLeaderBiasToTrans) before the
+    // others: a vnode starts its raft elect timer as soon as it is created, so the replica created
+    // first has a multi-second head start (each create-vnode takes ~0.5-2s). Combined with the elect
+    // baseline bias below this makes the initial leader deterministic instead of a 4-8s random race.
+    int32_t first = (pVgroup->replica > 1) ? (pVgroup->vgId % pVgroup->replica) : 0;
+    for (int32_t i = 0; i < pVgroup->replica; ++i) {
+      int32_t    vn = (first + i) % pVgroup->replica;
       SVnodeGid *pVgid = pVgroup->vnodeGid + vn;
       TAOS_CHECK_RETURN(mndAddCreateVnodeAction(pMnode, pTrans, pDb, pVgroup, pVgid));
     }
+
+    // Bias the first election toward vnodeGid[vgId % replica] so the initial leaders of the new
+    // database are spread across dnodes instead of all pinning to the smallest dnodeId. Runs after
+    // the vnodes exist (same groupId, so the group-parallel transaction keeps this order) and before
+    // the alter-confirm below, which needs a leader.
+    TAOS_CHECK_RETURN(mndAddInitialVgroupLeaderBiasToTrans(pMnode, pTrans, pVgroup));
 
     // TDMT_VND_ALTER_CONFIRM is a sync write, so it only succeeds once the vgroup has a leader.
     // Without this action the trans reaches commit (CREATING -> READY, visible to sdbFetch) while
