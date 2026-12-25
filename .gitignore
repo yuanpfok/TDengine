@@ -98,3 +98,6 @@ out/
 *.user
 .clangd/
 .cache/clangd/
+
+# docker image tarballs delivered out of band
+tdengine-multipath-*.tar.gz
