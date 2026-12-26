@@ -294,6 +294,36 @@ static void mndCalMqRebalance(SMnode *pMnode) {
   }
 }
 
+#ifndef TD_ENTERPRISE
+// P1: enqueue an internal `balance vgroup leader` request on the mnode write queue so the
+// work runs on the same worker/ordering as a user issued command. req.reserved == 2 marks an
+// internal auto trigger: the handler skips the user privilege check and runs in forced mode.
+static void mndPullupAutoBalanceLeader(SMnode *pMnode) {
+  mTrace("pullup auto balance leader");
+  SBalanceVgroupLeaderReq req = {0};
+  req.reserved = 2;
+  int32_t contLen = tSerializeSBalanceVgroupLeaderReq(NULL, 0, &req);
+  if (contLen <= 0) {
+    mError("failed to serialize auto balance leader req");
+    return;
+  }
+  void *pReq = rpcMallocCont(contLen);
+  if (pReq == NULL) {
+    mError("failed to alloc auto balance leader req since %s", terrstr());
+    return;
+  }
+  if (tSerializeSBalanceVgroupLeaderReq(pReq, contLen, &req) < 0) {
+    rpcFreeCont(pReq);
+    mError("failed to serialize auto balance leader req");
+    return;
+  }
+  SRpcMsg rpcMsg = {.msgType = TDMT_MND_BALANCE_VGROUP_LEADER, .pCont = pReq, .contLen = contLen};
+  if (tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &rpcMsg) < 0) {
+    mError("failed to put into write-queue since %s, line:%d", terrstr(), __LINE__);
+  }
+}
+#endif
+
 static void mndPullupTelem(SMnode *pMnode) {
   mTrace("pullup telem msg");
   int32_t contLen = 0;
@@ -537,6 +567,14 @@ void mndDoTimerPullupTask(SMnode *pMnode, int64_t sec) {
   if (sec % tsTransPullupInterval == 0) {
     mndPullupTrans(pMnode);
   }
+
+#ifndef TD_ENTERPRISE
+  // P1: periodically rebalance vgroup leaders over the online dnodes, so a tracker never stays
+  // tilted after node restart / join / leave. autoBalanceLeaderInterval == 0 disables it.
+  if (tsAutoBalanceLeaderInterval > 0 && sec % tsAutoBalanceLeaderInterval == 0) {
+    mndPullupAutoBalanceLeader(pMnode);
+  }
+#endif
 
   if (sec % tsCompactPullupInterval == 0) {
     mndPullupCompacts(pMnode);

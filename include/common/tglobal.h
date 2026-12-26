@@ -413,6 +413,7 @@ extern int32_t tsSnapSendPullupInterval;
 extern int32_t tsScanPullupInterval;
 extern int32_t tsInstancePullupInterval;
 extern int32_t tsMqRebalanceInterval;
+extern int32_t tsAutoBalanceLeaderInterval;
 extern int32_t tsTtlUnit;
 extern int32_t tsTtlPushIntervalSec;
 extern int32_t tsTtlBatchDropNum;

@@ -4308,7 +4308,7 @@ static int32_t mndLeaderBalanceFindDnode(SArray *pCnt, int32_t dnodeId) {
   return -1;
 }
 
-static int32_t mndCollectVgroupLeaders(SMnode *pMnode, SBalanceVgroupLeaderReq *pReq, SArray *pVgs) {
+static int32_t mndCollectVgroupLeaders(SMnode *pMnode, const SBalanceVgroupLeaderReq *pReq, SArray *pVgs) {
   void *pIter = NULL;
 
   while (1) {
@@ -4318,7 +4318,7 @@ static int32_t mndCollectVgroupLeaders(SMnode *pMnode, SBalanceVgroupLeaderReq *
 
     int32_t code = 0;
     do {
-      mDebug("balance leader scan: vgId:%d, db:%s, replica:%d, tsma:%d, v1:%d/%d", pVgroup->vgId, pVgroup->dbName,
+      mTrace("balance leader scan: vgId:%d, db:%s, replica:%d, tsma:%d, v1:%d/%d", pVgroup->vgId, pVgroup->dbName,
              pVgroup->replica, (int32_t)pVgroup->isTsma, pVgroup->vnodeGid[0].dnodeId,
              (int32_t)pVgroup->vnodeGid[0].syncState);
       if (pVgroup->isTsma || pVgroup->replica <= 1) break;
@@ -4363,10 +4363,13 @@ static int32_t mndCollectVgroupLeaders(SMnode *pMnode, SBalanceVgroupLeaderReq *
 // Background: mndSortVnodeGid() always sorts vnodeGid[] by dnodeId, and the leader of a freshly
 // created vgroup ends up on vnodeGid[0], i.e. the smallest dnode id of the replica set. Nothing
 // rebalances leaders afterwards, so low-id dnodes accumulate leaders while high-id dnodes can never
-// win an election. This handler plans a target distribution (leaders evenly spread over online
+// win an election. This planner computes a target distribution (leaders evenly spread over online
 // dnodes) and forces the chosen replicas to take over via mndAddVgroupBalanceToTrans().
-int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
-  SMnode *pMnode = pReq->info.node;
+//
+// pOrigReq is the rpc message of the manual command, or NULL when the call comes from the automatic
+// leader-balance timer (P1, see mndPullupAutoBalanceLeader in mndMain.c).
+static int32_t mndBalanceVgroupLeader(SMnode *pMnode, const SBalanceVgroupLeaderReq *pReq, bool force,
+                                      const SRpcMsg *pOrigReq) {
   int32_t code = -1;
   SArray *pVgs = NULL;
   SArray *pMoves = NULL;
@@ -4374,21 +4377,13 @@ int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
   SArray *pDnodes = NULL;
   STrans *pTrans = NULL;
   int64_t curMs = taosGetTimestampMs();
-  int64_t tss = taosGetTimestampMs();
+  bool    autoTrigger = (pOrigReq == NULL);
 
-  SBalanceVgroupLeaderReq req = {0};
-  if (tDeserializeSBalanceVgroupLeaderReq(pReq->pCont, pReq->contLen, &req) != 0) {
-    code = TSDB_CODE_INVALID_MSG;
-    goto _OVER;
+  if (autoTrigger) {
+    mTrace("start to auto balance vgroup leader, vgId:%d, db:%s, force:%d", pReq->vgId, pReq->db, (int32_t)force);
+  } else {
+    mInfo("start to balance vgroup leader, vgId:%d, db:%s, force:%d", pReq->vgId, pReq->db, (int32_t)force);
   }
-
-  if ((code = mndCheckOperPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_BALANCE_VGROUP_LEADER)) !=
-      0) {
-    goto _OVER;
-  }
-
-  bool force = (req.reserved == 1);
-  mInfo("start to balance vgroup leader, vgId:%d, db:%s, force:%d", req.vgId, req.db, (int32_t)force);
 
   pVgs = taosArrayInit(64, sizeof(SLeaderBalanceVg));
   pMoves = taosArrayInit(32, sizeof(SLeaderBalanceMove));
@@ -4399,11 +4394,15 @@ int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  if ((code = mndCollectVgroupLeaders(pMnode, &req, pVgs)) != 0) goto _OVER;
+  if ((code = mndCollectVgroupLeaders(pMnode, pReq, pVgs)) != 0) goto _OVER;
 
   int32_t numOfVgs = taosArrayGetSize(pVgs);
   if (numOfVgs == 0) {
-    mInfo("no vgroup need to balance leader");
+    if (autoTrigger) {
+      mTrace("no vgroup need to balance leader");
+    } else {
+      mInfo("no vgroup need to balance leader");
+    }
     code = 0;
     goto _OVER;
   }
@@ -4428,7 +4427,11 @@ int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
   }
 
   if (numOfOnline < 2) {
-    mInfo("no need to balance vgroup leader since online dnode num is %d", numOfOnline);
+    if (autoTrigger) {
+      mTrace("no need to balance vgroup leader since online dnode num is %d", numOfOnline);
+    } else {
+      mInfo("no need to balance vgroup leader since online dnode num is %d", numOfOnline);
+    }
     code = 0;
     goto _OVER;
   }
@@ -4486,12 +4489,16 @@ int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
 
   int32_t numOfMoves = taosArrayGetSize(pMoves);
   if (numOfMoves == 0) {
-    mInfo("no vgroup need to balance leader, current distribution is balanced");
+    if (autoTrigger) {
+      mTrace("no vgroup need to balance leader, current distribution is balanced");
+    } else {
+      mInfo("no vgroup need to balance leader, current distribution is balanced");
+    }
     code = 0;
     goto _OVER;
   }
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, pReq, "balance-vgroup-leader");
+  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, pOrigReq, "balance-vgroup-leader");
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
@@ -4501,7 +4508,15 @@ int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
   // The leader balance transaction only carries redo actions (force-follower + elect baseline),
   // it never modifies mnode metadata, so it must be flagged as changeless.
   mndTransSetChangeless(pTrans);
-  TAOS_CHECK_GOTO(mndTransCheckConflict(pMnode, pTrans), NULL, _OVER);
+  code = mndTransCheckConflict(pMnode, pTrans);
+  if (code != 0) {
+    if (autoTrigger) {
+      // A previous rebalance transaction is still running; try again on the next timer tick.
+      mInfo("skip auto balance vgroup leader since another transaction is in progress, code:%s", tstrerror(code));
+      code = 0;
+    }
+    goto _OVER;
+  }
 
   int32_t applied = 0;
   for (int32_t i = 0; i < numOfMoves; ++i) {
@@ -4529,18 +4544,13 @@ int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  if (mndTransPrepare(pMnode, pTrans) != 0) goto _OVER;
+  if ((code = mndTransPrepare(pMnode, pTrans)) != 0) goto _OVER;
   mInfo("trans:%d, prepared to balance leader of %d vgroups", pTrans->id, applied);
   code = TSDB_CODE_ACTION_IN_PROGRESS;
 
 _OVER:
-  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
-    mError("failed to balance vgroup leader since %s", tstrerror(code));
-  }
-
-  if (tsAuditLevel >= AUDIT_LEVEL_CLUSTER) {
-    double duration = (double)(taosGetTimestampMs() - tss) / 1000;
-    auditRecord(pReq, pMnode->clusterId, "balanceVgroupLeader", "", "", req.sql, req.sqlLen, duration, 0);
+  if (autoTrigger && code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("failed to auto balance vgroup leader since %s", tstrerror(code));
   }
 
   mndTransDrop(pTrans);
@@ -4548,6 +4558,48 @@ _OVER:
   taosArrayDestroy(pMoves);
   taosArrayDestroy(pCnt);
   taosArrayDestroy(pDnodes);
+  TAOS_RETURN(code);
+}
+
+int32_t mndProcessVgroupBalanceLeaderMsgImp(SRpcMsg *pReq) {
+  SMnode *pMnode = pReq->info.node;
+  int32_t code = -1;
+  int64_t tss = taosGetTimestampMs();
+  bool    autoTrigger = false;
+
+  SBalanceVgroupLeaderReq req = {0};
+  if (tDeserializeSBalanceVgroupLeaderReq(pReq->pCont, pReq->contLen, &req) != 0) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _OVER;
+  }
+
+  // P1: the mnode timer enqueues an internal request with reserved == 2 (see
+  // mndPullupAutoBalanceLeader in mndMain.c) to run the same forced planner in the background.
+  // Clients only ever send 0 (non-forced) or 1 (forced), so this cannot be triggered from SQL.
+  autoTrigger = (req.reserved == 2);
+  if (!autoTrigger) {
+    if ((code = mndCheckOperPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq),
+                                      MND_OPER_BALANCE_VGROUP_LEADER)) != 0) {
+      goto _OVER;
+    }
+  }
+
+  bool force = autoTrigger || (req.reserved == 1);
+  code = mndBalanceVgroupLeader(pMnode, &req, force, autoTrigger ? NULL : pReq);
+  if (autoTrigger) {
+    code = 0;  // internal trigger has no rpc client waiting for a response
+  }
+
+_OVER:
+  if (!autoTrigger && code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("failed to balance vgroup leader since %s", tstrerror(code));
+  }
+
+  if (!autoTrigger && tsAuditLevel >= AUDIT_LEVEL_CLUSTER) {
+    double duration = (double)(taosGetTimestampMs() - tss) / 1000;
+    auditRecord(pReq, pMnode->clusterId, "balanceVgroupLeader", "", "", req.sql, req.sqlLen, duration, 0);
+  }
+
   tFreeSBalanceVgroupLeaderReq(&req);
   TAOS_RETURN(code);
 }
