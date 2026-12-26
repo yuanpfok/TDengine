@@ -4426,6 +4426,19 @@ static int32_t mndBalanceVgroupLeader(SMnode *pMnode, const SBalanceVgroupLeader
     if (item.online) ++numOfOnline;
   }
 
+  // P1 policy: the automatic scheduler only rebalances while every dnode is online. When a dnode
+  // just went offline it is usually being restarted/repaired and may come back within a short time;
+  // Raft already re-elects the affected leaders in seconds, so moving leaders around the shrunk
+  // cluster would only add extra elections now and yet another round of elections once the dnode
+  // returns. Balancing resumes on the first timer tick after all dnodes are online again. If a
+  // dnode is down for good, the manual `balance vgroup leader ... force` command still works.
+  int32_t numOfDnodes = (int32_t)taosArrayGetSize(pDnodes);
+  if (autoTrigger && numOfOnline < numOfDnodes) {
+    mTrace("skip auto balance vgroup leader since not all dnodes are online (%d/%d)", numOfOnline, numOfDnodes);
+    code = 0;
+    goto _OVER;
+  }
+
   if (numOfOnline < 2) {
     if (autoTrigger) {
       mTrace("no need to balance vgroup leader since online dnode num is %d", numOfOnline);
