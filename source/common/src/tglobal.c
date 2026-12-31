@@ -3741,13 +3741,12 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
   }
 
   if (strcasecmp(name, "numOfCompactThreads") == 0) {
-#ifdef TD_ENTERPRISE
+    // Community edition customization: accept the value instead of rejecting it, so the parameter
+    // can be tuned with ALTER the same way as in the enterprise build. The vnode-compact worker
+    // pool exists in both flavours (vnodeAsyncOpen uses tsNumOfCompactThreads for it); only the
+    // COMPACT tasks that feed it are enterprise-only, so this assignment is safe here.
     tsNumOfCompactThreads = pItem->i32;
     code = TSDB_CODE_SUCCESS;
-    // tsdbAlterNumCompactThreads();
-#else
-    code = TSDB_CODE_INVALID_CFG;
-#endif
     goto _exit;
   }
 #ifdef TD_ENTERPRISE
