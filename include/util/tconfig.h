@@ -74,12 +74,20 @@ typedef enum {
   CFG_DYN_ENT_BOTH_LAZY = CFG_DYN_BOTH_LAZY,
   CFG_DYN_ENT_BOTH = CFG_DYN_BOTH,
 #else
-  CFG_DYN_ENT_SERVER = CFG_DYN_NONE,
-  CFG_DYN_ENT_CLIENT = CFG_DYN_NONE,
-  CFG_DYN_ENT_SERVER_LAZY = CFG_DYN_NONE,
-  CFG_DYN_ENT_CLIENT_LAZY = CFG_DYN_NONE,
-  CFG_DYN_ENT_BOTH_LAZY = CFG_DYN_NONE,
-  CFG_DYN_ENT_BOTH = CFG_DYN_NONE,
+  // Community edition customization: keep the same dynamic-update capability as the enterprise
+  // build instead of collapsing every CFG_DYN_ENT_* item to CFG_DYN_NONE. With CFG_DYN_NONE,
+  // checkItemDyn() rejects the item in cfgCheckRangeForDynUpdate(), so `ALTER ... 'name' 'value'`
+  // fails with "Invalid config option" for parameters such as numOfCommitThreads,
+  // numOfVnodeQueryThreads, numOfCompactThreads, supportVnodes and metaEntryCacheSize, leaving
+  // taos.cfg as the only way to tune them (which v3.4 no longer reloads after the first start).
+  // Only the alter-time validation changes here; whether an enterprise-only feature actually takes
+  // effect still depends on the feature being compiled in.
+  CFG_DYN_ENT_SERVER = CFG_DYN_SERVER,
+  CFG_DYN_ENT_CLIENT = CFG_DYN_CLIENT,
+  CFG_DYN_ENT_SERVER_LAZY = CFG_DYN_SERVER_LAZY,
+  CFG_DYN_ENT_CLIENT_LAZY = CFG_DYN_CLIENT_LAZY,
+  CFG_DYN_ENT_BOTH_LAZY = CFG_DYN_BOTH_LAZY,
+  CFG_DYN_ENT_BOTH = CFG_DYN_BOTH,
 #endif
 } ECfgDynType;
 
